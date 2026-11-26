@@ -138,6 +138,8 @@ def restore_if_missing(game_id, name, save_path):
         print(f"[DEBUG] Restore failed: {e}")
 
 # --- Full-Data Backup / Restore (export-to-file, not the auto save backup above) ---
+last_restore_new_ghosts = []  # [(game_id, name), ...] created as ghosts by the most recent restore_backup_archive()
+
 def create_backup_archive(dest_zip_path):
     """Bundles every game's current playtime/last-played stats plus each game's already-
     backed-up save files into one .rpbackup zip at dest_zip_path, so the user can move it
@@ -148,18 +150,21 @@ def create_backup_archive(dest_zip_path):
     different id to the same game. Returns the metadata dict written into the archive."""
     import database as db  # local import - avoids a circular import at module load time
 
-    games = db.get_all_games()
+    # get_every_game() = installed games AND ghosts (removed-but-remembered games), so a
+    # ghost's name/playtime/saves are carried into every backup, new or overwritten.
+    games = db.get_every_game()
     metadata = {}
-    for game_id, name, exe_path, save_path, last_played, total_minutes in games:
+    for game_id, name, exe_path, save_path, last_played, total_minutes, archived in games:
         metadata[name] = {
             "last_played": last_played,
             "total_minutes": total_minutes,
+            "archived": bool(archived),
         }
 
     with zipfile.ZipFile(dest_zip_path, "w", zipfile.ZIP_DEFLATED) as zf:
         zf.writestr("metadata.json", json.dumps(metadata, indent=2))
 
-        for game_id, name, exe_path, save_path, last_played, total_minutes in games:
+        for game_id, name, exe_path, save_path, last_played, total_minutes, archived in games:
             backup_dir = get_backup_dir(game_id, name)
             if not os.path.isdir(backup_dir) or not os.listdir(backup_dir):
                 continue
@@ -176,9 +181,10 @@ def create_backup_archive(dest_zip_path):
 
 def restore_backup_archive(zip_path):
     """Restores playtime/last-played + save files from a .rpbackup archive created by
-    create_backup_archive(). Only touches games that already exist in the CURRENT library
-    (matched by exact name) - anything in the backup that isn't in the library yet is
-    skipped and reported back, rather than guessed at or silently dropped. Playtime is
+    create_backup_archive(). Games are matched by exact name against the current library
+    (installed games and ghosts alike). A game in the backup that this library doesn't
+    know yet is created as a GHOST (name + playtime + saves, no exe) instead of being
+    dropped, so nothing in a backup is ever lost on restore. Playtime is
     merged non-destructively via db.merge_restored_stats() (never lowers existing
     progress). Save files are restored only into this game's backup_dir - never written
     directly into the live save_path - so the existing restore_if_missing() check (which
@@ -191,11 +197,18 @@ def restore_backup_archive(zip_path):
     if not os.path.isfile(zip_path):
         return [], []
 
+    # Match against installed games AND ghosts. Ghosts are inserted first so that if an
+    # installed game and a ghost ever share a name, the installed one wins the lookup.
     games_by_name = {}
-    for game_id, name, exe_path, save_path, last_played, total_minutes in db.get_all_games():
+    for game_id, name, exe_path, save_path, last_played, total_minutes, archived in sorted(
+            db.get_every_game(), key=lambda g: 0 if g[6] else 1):
         games_by_name[name] = game_id
 
     restored, skipped = [], []
+    # Games this restore had to create from scratch (as ghosts) - main.py reads this right
+    # after the call to fetch their cover/hero art in the background.
+    global last_restore_new_ghosts
+    last_restore_new_ghosts = []
 
     with zipfile.ZipFile(zip_path, "r") as zf:
         try:
@@ -207,8 +220,13 @@ def restore_backup_archive(zip_path):
         for name, stats in metadata.items():
             game_id = games_by_name.get(name)
             if game_id is None:
-                skipped.append(name)
-                continue
+                # Not in this library yet (typical after migrating to a new PC). Instead of
+                # skipping it, remember it as a ghost: name, playtime and saves come back,
+                # and the user can relink it to a real exe later. No exe/save path exists
+                # for it on this machine, so none is invented.
+                game_id = db.add_archived_game(name, stats.get("last_played"), stats.get("total_minutes", 0))
+                games_by_name[name] = game_id
+                last_restore_new_ghosts.append((game_id, name))
 
             db.merge_restored_stats(game_id, stats.get("last_played"), stats.get("total_minutes", 0))
 

@@ -57,6 +57,8 @@ slot_occupants = {}
 # second - that per-frame DB round-trip was a real source of the sluggish feel during
 # ordinary hovering, not just a theoretical one.
 _last_known_games = []
+_last_known_ghosts = []   # ghost games (removed-but-remembered), refreshed by redraw_all()
+_ghost_id_set = set()     # their ids - lets the art/button code ask "is this game a ghost?" cheaply
 add_game_window_open = False
 music_popup_open = False       # whether the small "Music On" toggle popup is currently shown
 music_popup_window = None      # its CTkToplevel, while open
@@ -103,6 +105,8 @@ launch_hover_progress = 0.0
 launch_hover_target = 0.0
 cogwheel_angle = 0.0
 cogwheel_hovered = False
+delete_hover_progress = 0.0   # ghost page DELETE button: same lift/colour hover as RELINK
+delete_hover_target = 0.0
 
 # Fire spark particle system - ambient embers drifting from the bottom of the content area
 # to the top, behind every card/UI element but in front of the hero art. State (position,
@@ -375,7 +379,8 @@ def _get_cached_card_pil(g_id, g_name, w, h):
     except Exception:
         mtime = None
 
-    key = (g_id, int(w), int(h), mtime)
+    is_ghost = g_id in _ghost_id_set
+    key = (g_id, int(w), int(h), mtime, is_ghost)
     cached = _card_pil_cache.get(key)
     if cached is not None:
         return cached, key
@@ -387,6 +392,9 @@ def _get_cached_card_pil(g_id, g_name, w, h):
             pil_img = Image.new("RGB", (600, 900), (40, 40, 45))
     else:
         pil_img = Image.new("RGB", (600, 900), (40, 40, 45))
+
+    if is_ghost:
+        pil_img = pil_img.convert("L").convert("RGB")  # ghosts are shown in black & white
 
     card_img = rounded_image(pil_img, w, h, radius=12, resample=Image.LANCZOS)
     _card_pil_cache[key] = card_img
@@ -749,7 +757,8 @@ def load_settings_icon(size, color="white"):
 _hero_composite_cache = {}
 
 def build_background_composite(hero_path, width, height, game=None, is_running=False):
-    cache_key = (hero_path, width, height, add_game_window_open, current_view, game[0] if game else None, is_running)
+    is_ghost = bool(game) and game[0] in _ghost_id_set
+    cache_key = (hero_path, width, height, add_game_window_open, current_view, game[0] if game else None, is_running, is_ghost)
     if cache_key in _hero_composite_cache:
         return _hero_composite_cache[cache_key]
 
@@ -766,6 +775,9 @@ def build_background_composite(hero_path, width, height, game=None, is_running=F
             img = Image.new("RGB", (width, height), (18, 18, 22))
     else:
         img = Image.new("RGB", (width, height), (18, 18, 22))
+
+    if is_ghost:
+        img = img.convert("L").convert("RGB")  # ghost game: hero art in black & white
 
     gradient = Image.new("L", (width, height), 0)
     gpix = gradient.load()
@@ -800,6 +812,7 @@ def draw_launch_and_settings_buttons(canvas, width, height, game, is_running, ho
     if not game or current_view not in ("carousel", "focus"):
         return
 
+    is_ghost = game[0] in _ghost_id_set
     btn_w, btn_h = 190, 56
     btn_x = width - 240
     lift_offset = int(6 * hover_progress)
@@ -815,7 +828,7 @@ def draw_launch_and_settings_buttons(canvas, width, height, game, is_running, ho
         r_val = int(r_base + (r_target - r_base) * hover_progress)
         g_val = int(g_base + (g_target - g_base) * hover_progress)
         b_val = int(b_base + (b_target - b_base) * hover_progress)
-        text_str = "LAUNCH"
+        text_str = "RELINK" if is_ghost else "LAUNCH"
     
     btn_img = draw_smooth_rounded_rect(btn_w, btn_h, btn_h / 2, (r_val, g_val, b_val, 255))
     pdraw = ImageDraw.Draw(btn_img)
@@ -832,44 +845,82 @@ def draw_launch_and_settings_buttons(canvas, width, height, game, is_running, ho
     card_image_refs["_dyn_launch_btn"] = btn_photo
     canvas.create_image(btn_x, btn_y, anchor="nw", image=btn_photo, tags="dynamic_ui")
 
-    settings_w, settings_h = 56, 56
-    settings_x = width - 310
-    settings_y = height - 100
+    if not is_ghost:
+        # Ghosts have no settings page (nothing to edit until they're relinked), so no cog.
+        settings_w, settings_h = 56, 56
+        settings_x = width - 310
+        settings_y = height - 100
 
-    settings_img = draw_smooth_rounded_rect(settings_w, settings_h, settings_h / 2, (43, 43, 43, 255))
+        settings_img = draw_smooth_rounded_rect(settings_w, settings_h, settings_h / 2, (43, 43, 43, 255))
 
-    # load_settings_icon() returns the real PNG (or the hand-drawn fallback if it's
-    # missing) at angle 0; the hover-spin is applied as a post-hoc rotation here instead
-    # of being baked into the icon generation, since a raster PNG can't take an "angle"
-    # param the way the old procedurally-drawn gear could. Equivalent result either way -
-    # a full gear icon rotated about its own center looks identical to one drawn with an
-    # offset tooth angle, since it's radially symmetric.
-    gear_icon = load_settings_icon(size=26, color="white")
-    if cog_angle:
-        gear_icon = gear_icon.rotate(-math.degrees(cog_angle), resample=Image.BICUBIC, expand=False)
-    gx = (settings_w - gear_icon.width) // 2
-    gy = (settings_h - gear_icon.height) // 2
-    settings_img.paste(gear_icon, (gx, gy), gear_icon)
+        # load_settings_icon() returns the real PNG (or the hand-drawn fallback if it's
+        # missing) at angle 0; the hover-spin is applied as a post-hoc rotation here instead
+        # of being baked into the icon generation, since a raster PNG can't take an "angle"
+        # param the way the old procedurally-drawn gear could. Equivalent result either way -
+        # a full gear icon rotated about its own center looks identical to one drawn with an
+        # offset tooth angle, since it's radially symmetric.
+        gear_icon = load_settings_icon(size=26, color="white")
+        if cog_angle:
+            gear_icon = gear_icon.rotate(-math.degrees(cog_angle), resample=Image.BICUBIC, expand=False)
+        gx = (settings_w - gear_icon.width) // 2
+        gy = (settings_h - gear_icon.height) // 2
+        settings_img.paste(gear_icon, (gx, gy), gear_icon)
 
-    settings_photo = ImageTk.PhotoImage(settings_img)
-    card_image_refs["_dyn_settings_btn"] = settings_photo
-    canvas.create_image(settings_x, settings_y, anchor="nw", image=settings_photo, tags="dynamic_ui")
+        settings_photo = ImageTk.PhotoImage(settings_img)
+        card_image_refs["_dyn_settings_btn"] = settings_photo
+        canvas.create_image(settings_x, settings_y, anchor="nw", image=settings_photo, tags="dynamic_ui")
+
+    if is_ghost:
+        # DELETE sits right beside RELINK: exactly the same size, and the same hover lift +
+        # colour fade (dark pill that lightens), driven by its own delete_hover_progress.
+        del_w, del_h = btn_w, btn_h
+        del_x = btn_x - 14 - del_w
+        del_lift = int(6 * delete_hover_progress)
+        del_y = height - 100
+        del_draw_y = del_y - del_lift
+        dr = int(43 + (72 - 43) * delete_hover_progress)
+        dg = int(43 + (72 - 43) * delete_hover_progress)
+        db_ = int(43 + (72 - 43) * delete_hover_progress)
+        del_img = draw_smooth_rounded_rect(del_w, del_h, del_h / 2, (dr, dg, db_, 255))
+        del_draw = ImageDraw.Draw(del_img)
+        del_font = get_pil_font(25)
+        del_bbox = del_draw.textbbox((0, 0), "DELETE", font=del_font)
+        del_draw.text(((del_w - (del_bbox[2] - del_bbox[0])) / 2 - del_bbox[0],
+                       (del_h - (del_bbox[3] - del_bbox[1])) / 2 - del_bbox[1]),
+                      "DELETE", fill="white", font=del_font)
+        del_photo = ImageTk.PhotoImage(del_img)
+        card_image_refs["_dyn_delete_btn"] = del_photo
+        canvas.create_image(del_x, del_draw_y, anchor="nw", image=del_photo, tags="dynamic_ui")
 
     if not add_game_window_open and not is_running:
         game_id, name, exe_path, save_path, _, _ = game
         btn_hit = canvas.create_rectangle(btn_x, btn_y, btn_x + btn_w, btn_y + btn_h, fill="", outline="", tags="dynamic_ui")
-        canvas.tag_bind(btn_hit, "<Button-1>", lambda e: [audio.play_sfx("bong"), launch_game(game_id, name, exe_path, save_path)])
+        if is_ghost:
+            canvas.tag_bind(btn_hit, "<Button-1>", lambda e: [audio.play_sfx("bong"), relink_ghost_game(game_id)])
+        else:
+            canvas.tag_bind(btn_hit, "<Button-1>", lambda e: [audio.play_sfx("bong"), launch_game(game_id, name, exe_path, save_path)])
         canvas.tag_bind(btn_hit, "<Enter>", lambda e: [setattr(sys.modules[__name__], 'launch_hover_target', 1.0)])
         canvas.tag_bind(btn_hit, "<Leave>", lambda e: [setattr(sys.modules[__name__], 'launch_hover_target', 0.0)])
 
-        settings_hit = canvas.create_rectangle(settings_x, settings_y, settings_x + settings_w, settings_y + settings_h, fill="", outline="", tags="dynamic_ui")
-        # Force cogwheel_hovered False on click, not just on <Leave>: opening the modal
-        # hides/deletes this hit rect while the mouse is still over it, so no <Leave>
-        # ever fires and the spin would otherwise run forever until a real hover
-        # cycle happened to reset it.
-        canvas.tag_bind(settings_hit, "<Button-1>", lambda e: [setattr(sys.modules[__name__], 'cogwheel_hovered', False), audio.play_sfx("bong"), open_game_settings_form(game)])
-        canvas.tag_bind(settings_hit, "<Enter>", lambda e: [setattr(sys.modules[__name__], 'cogwheel_hovered', True)])
-        canvas.tag_bind(settings_hit, "<Leave>", lambda e: [setattr(sys.modules[__name__], 'cogwheel_hovered', False)])
+        if is_ghost:
+            # Hit zone stays at the button's FIXED resting spot (only the picture lifts), so the
+            # hover can't flicker Enter/Leave as it moves.
+            del_hit = canvas.create_rectangle(del_x, del_y, del_x + del_w, del_y + del_h, fill="", outline="", tags="dynamic_ui")
+            # Reset the hover on click too: opening the confirm popup deletes this hit rect
+            # while the mouse is still over it, so no <Leave> would ever fire.
+            canvas.tag_bind(del_hit, "<Button-1>", lambda e: [setattr(sys.modules[__name__], 'delete_hover_target', 0.0), audio.play_sfx("bong"), open_ghost_delete_confirm(game_id)])
+            canvas.tag_bind(del_hit, "<Enter>", lambda e: [setattr(sys.modules[__name__], 'delete_hover_target', 1.0)])
+            canvas.tag_bind(del_hit, "<Leave>", lambda e: [setattr(sys.modules[__name__], 'delete_hover_target', 0.0)])
+
+        if not is_ghost:
+            settings_hit = canvas.create_rectangle(settings_x, settings_y, settings_x + settings_w, settings_y + settings_h, fill="", outline="", tags="dynamic_ui")
+            # Force cogwheel_hovered False on click, not just on <Leave>: opening the modal
+            # hides/deletes this hit rect while the mouse is still over it, so no <Leave>
+            # ever fires and the spin would otherwise run forever until a real hover
+            # cycle happened to reset it.
+            canvas.tag_bind(settings_hit, "<Button-1>", lambda e: [setattr(sys.modules[__name__], 'cogwheel_hovered', False), audio.play_sfx("bong"), open_game_settings_form(game)])
+            canvas.tag_bind(settings_hit, "<Enter>", lambda e: [setattr(sys.modules[__name__], 'cogwheel_hovered', True)])
+            canvas.tag_bind(settings_hit, "<Leave>", lambda e: [setattr(sys.modules[__name__], 'cogwheel_hovered', False)])
 
 def _recompute_slot_occupants(center_idx, all_games):
     global slot_occupants
@@ -1354,6 +1405,16 @@ def animate_launch_hover():
         launch_hover_progress = launch_hover_target
         updated = True
 
+    # DELETE button (ghost page) eases the same way as RELINK
+    global delete_hover_progress, delete_hover_target
+    ddiff = delete_hover_target - delete_hover_progress
+    if abs(ddiff) > 0.01:
+        delete_hover_progress += ddiff * 0.25
+        updated = True
+    elif delete_hover_progress != delete_hover_target:
+        delete_hover_progress = delete_hover_target
+        updated = True
+
     if cogwheel_hovered:
         cogwheel_angle += 0.08
         updated = True
@@ -1371,7 +1432,7 @@ def animate_launch_hover():
         # movement. The library can't change mid-hover from something other code already
         # calls redraw_all() for anyway, so this cache is never more than one real
         # redraw stale.
-        games_by_id = {g[0]: g for g in _last_known_games}
+        games_by_id = {g[0]: g for g in _last_known_games + _last_known_ghosts}
         game_id_to_show = focus_game_id if current_view == "focus" else selected_game_id
         game = games_by_id.get(game_id_to_show)
         is_running = bool(active_sessions.get(game[0])) if game else False
@@ -1690,7 +1751,11 @@ def render_library_grid():
     if library_content_wrap is None:
         return
 
-    all_games = db.get_all_games()
+    # Installed games first, ghosts (removed-but-remembered) after them.
+    installed_games = db.get_all_games()
+    ghost_games = db.get_archived_games()
+    ghost_ids = {g[0] for g in ghost_games}
+    all_games = installed_games + ghost_games
     q = library_search_query.strip().lower()
     display_games = [g for g in all_games if q in g[1].lower()] if q else all_games
     display_by_id = {g[0]: g for g in display_games}
@@ -1764,6 +1829,11 @@ def render_library_grid():
         except Exception:
             pil_img = Image.new("RGB", (600, 900), (40, 40, 45))
 
+        is_ghost = g_id in ghost_ids
+        if is_ghost:
+            # Ghost = removed game the launcher still remembers: cover goes black & white.
+            pil_img = pil_img.convert("L").convert("RGB")
+
         normal_art, hover_art = build_library_card_art(pil_img, card_w, card_h)
         hover_photo = ImageTk.PhotoImage(hover_art)
         start_photo = make_faded_card_photo(normal_art, 0.0)
@@ -1821,6 +1891,303 @@ def _step_library_grid_fade(fade_targets, step, batch_gen):
     if step < LIB_FADE_STEPS and still_active:
         app.after(LIB_FADE_STEP_MS, lambda: _step_library_grid_fade(still_active, step + 1, batch_gen))
 
+class InWindowPanel(ctk.CTkFrame):
+    """A pop-up that lives INSIDE the main window instead of being a separate OS window.
+
+    The Settings / Add Game / Backup & Restore forms and the music pill used to be borderless
+    CTkToplevel windows, which is why Windows showed several extra "windows" on the taskbar.
+    This class exposes the same handful of calls those forms already make (geometry,
+    attributes("-alpha", ...), configure, protocol, ...), so their code barely changes - but
+    the panel is just a frame placed on top of the main window.
+
+    Differences from a real window, on purpose:
+      - "-alpha" drives a short slide-up/slide-down + show/hide, and (on Windows 8+) a real
+        fade through a layered child window, so panels slide AND fade in/out together
+        (the existing 12-step fade loops animate both unchanged).
+      - It sits centered in the window unless place_at() gives it a spot, and it can't be
+        dragged around (the old drag code calls geometry("+x+y"), which is ignored here).
+      - It ignores configure(fg_color=...): its own color has to stay the dark backdrop so the
+        rounded corners of the card inside it blend into the dimmed window behind.
+    """
+    _live = []
+    BACKDROP = "#0f0f12"
+    SLIDE_PX = 18
+
+    def __init__(self, master):
+        super().__init__(master, fg_color=self.BACKDROP, corner_radius=0, border_width=0, width=10, height=10)
+        self.pack_propagate(False)
+        self.grid_propagate(False)
+        self._pw, self._ph = 10, 10
+        self._pos = None
+        self._alpha = 0.0
+        self._layered = False       # True once the Win32 layered style is switched on (real fade)
+        self._fade_ok = True        # flips to False if the Win32 calls ever fail -> slide only
+        InWindowPanel._live.append(self)
+
+    # --- Toplevel-style calls the existing form code makes (mostly deliberate no-ops) ---
+    def title(self, *a, **k): pass
+    def resizable(self, *a, **k): pass
+    def overrideredirect(self, *a, **k): pass
+    def transient(self, *a, **k): pass
+    def protocol(self, *a, **k): pass
+
+    def geometry(self, spec=None):
+        import re
+        m = re.match(r"^\s*(\d+)x(\d+)", spec or "")
+        if m:
+            self._pw, self._ph = int(m.group(1)), int(m.group(2))
+            super().configure(width=self._pw, height=self._ph)
+            self._apply_alpha()
+        # a bare "+x+y" (the old drag-the-window code) is ignored: panels stay put.
+
+    def place_at(self, x, y):
+        """Pin the panel to an exact spot (window coordinates) instead of centering it."""
+        self._pos = (x, y)
+        self._apply_alpha()
+
+    def attributes(self, *args):
+        if len(args) >= 2 and str(args[0]).lstrip("-") == "alpha":
+            self._alpha = max(0.0, min(1.0, float(args[1])))
+            self._apply_alpha()
+    wm_attributes = attributes
+
+    def configure(self, **kwargs):
+        kwargs.pop("fg_color", None)
+        if kwargs:
+            super().configure(**kwargs)
+
+    def _set_real_opacity(self, a):
+        """Real see-through fade for the whole panel (card + every widget on it) using a
+        Win32 layered child window (Windows 8+). Returns False if it isn't available, in
+        which case the panel just keeps its slide animation without the fade."""
+        if not self._fade_ok:
+            return False
+        try:
+            user32 = ctypes.windll.user32
+            user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+            user32.GetWindowLongW.restype = ctypes.c_long
+            user32.SetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int, ctypes.c_long]
+            user32.SetWindowLongW.restype = ctypes.c_long
+            user32.SetLayeredWindowAttributes.argtypes = [wintypes.HWND, wintypes.DWORD, ctypes.c_ubyte, wintypes.DWORD]
+            user32.SetLayeredWindowAttributes.restype = wintypes.BOOL
+            hwnd = self.winfo_id()
+            GWL_EXSTYLE, WS_EX_LAYERED, LWA_ALPHA = -20, 0x00080000, 0x2
+            if not self._layered:
+                ex = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
+                user32.SetWindowLongW(hwnd, GWL_EXSTYLE, ex | WS_EX_LAYERED)
+                self._layered = True
+            ok = user32.SetLayeredWindowAttributes(hwnd, 0, int(round(max(0.0, min(1.0, a)) * 255)), LWA_ALPHA)
+            if not ok:
+                self._fade_ok = False
+            return bool(ok)
+        except Exception:
+            self._fade_ok = False
+            return False
+
+    def _apply_alpha(self):
+        try:
+            if self._alpha <= 0.01:
+                self.place_forget()
+                return
+            # Fade first (so the panel is never shown at the wrong opacity), then slide.
+            self._set_real_opacity(self._alpha)
+            if self._pos is None:
+                win_w = self._reverse_widget_scaling(self.master.winfo_width())
+                win_h = self._reverse_widget_scaling(self.master.winfo_height())
+                x, y = (win_w - self._pw) // 2, (win_h - self._ph) // 2
+            else:
+                x, y = self._pos
+            self.place(x=x, y=y + int(round((1 - self._alpha) * self.SLIDE_PX)))
+            self.lift()
+        except Exception:
+            pass  # panel was destroyed mid-animation - nothing left to move
+
+    def destroy(self):
+        try:
+            InWindowPanel._live.remove(self)
+        except ValueError:
+            pass
+        super().destroy()
+
+
+def _keep_panels_on_top():
+    """Panels are ordinary widgets, so a redraw that creates the library grid (also a
+    widget) would otherwise stack above them. Called after every redraw_all()."""
+    for panel in list(InWindowPanel._live):
+        try:
+            if panel.winfo_exists() and panel.winfo_ismapped():
+                panel.lift()
+        except Exception:
+            pass
+
+
+def open_confirm_panel(title, body, buttons, width=480, height=260):
+    """Small in-window popup in the same style as the other forms: a title, a message and
+    1-2 buttons. buttons = [(label, style, handler), ...] with style "dark" | "light" |
+    "danger"; handler(close) is called on click, and close(on_complete=None) closes the
+    popup (then runs on_complete). Registers with the modal system, so sidebar navigation
+    or opening another form closes it like any other modal."""
+    global add_game_window_open, active_modal_close_fn
+    close_active_modal_if_any()
+    add_game_window_open = True
+    redraw_all()
+
+    W, H = width, height
+    form = InWindowPanel(app)
+    form.geometry(f"{W}x{H}")
+    form.attributes("-alpha", 0.0)
+
+    pop_steps = 12
+    def run_pop_in(step=0):
+        if step > pop_steps:
+            form.attributes("-alpha", 1.0)
+            return
+        t = step / pop_steps
+        form.attributes("-alpha", 1 - pow(1 - t, 3))
+        app.after(16, lambda: run_pop_in(step + 1))
+
+    form.after(20, lambda: run_pop_in(0))
+
+    def close_modal_with_animation(on_complete=None):
+        def run_pop_out(step=0):
+            if step > pop_steps:
+                if on_complete:
+                    on_complete()
+                return
+            t = step / pop_steps
+            form.attributes("-alpha", max(0.0, pow(1 - t, 3)))
+            form.after(16, lambda: run_pop_out(step + 1))
+        run_pop_out(0)
+
+        global add_game_window_open, active_modal_close_fn
+        add_game_window_open = False
+        active_modal_close_fn = None
+        animate_sidebar_indicator(get_indicator_y_for_current_view())
+        redraw_all()
+
+    def close(on_complete=None):
+        close_modal_with_animation(on_complete=lambda: [
+            form.destroy(),
+            on_complete() if on_complete else None
+        ])
+
+    active_modal_close_fn = close
+
+    card = ctk.CTkFrame(form, fg_color="#585858", corner_radius=20, border_width=0)
+    card.pack(fill="both", expand=True, padx=0, pady=0)
+
+    ctk.CTkLabel(card, text=title, font=get_ctk_font(22), text_color="#ffffff",
+                 wraplength=W - 60).place(x=W // 2, y=42, anchor="center")
+    ctk.CTkLabel(card, text=body, font=get_ctk_font(13), text_color="#d9d9d9",
+                 justify="center", wraplength=W - 70).place(x=W // 2, y=(H - 70 + 70) // 2 - 22, anchor="center")
+
+    styles = {
+        "dark":   ("#2b2b2b", "#3b3b3b", "#ffffff"),
+        "light":  ("#d9d9d9", "#c0c0c0", "#121216"),
+        "danger": ("#c0392b", "#a93226", "#ffffff"),
+    }
+    btn_w, gap = 150, 19
+    total = len(buttons) * btn_w + (len(buttons) - 1) * gap
+    x = (W - total) // 2
+    for label, style, handler in buttons:
+        fg, hover, txt = styles.get(style, styles["dark"])
+        ctk.CTkButton(
+            card, text=label, width=btn_w, height=39, font=get_ctk_font(17),
+            fg_color=fg, hover_color=hover, text_color=txt, corner_radius=19.5,
+            command=_bong(lambda h=handler: h(close))
+        ).place(x=x, y=H - 70, anchor="nw")
+        x += btn_w + gap
+
+
+def open_ghost_delete_confirm(game_id):
+    """DELETE button on a ghost's page: asks "Delete permanently?" (yes/no). Yes removes the
+    ghost's database row and its cached cover/hero art. The game's backed-up SAVE files are
+    never touched - the launcher doesn't destroy saves on its own."""
+    ghost = next((g for g in db.get_archived_games() if g[0] == game_id), None)
+    if ghost is None:
+        return
+    g_id, name, old_exe, old_save, last_played, total_minutes = ghost
+
+    lines = [f"\"{name}\" will be removed from your launcher for good."]
+    if total_minutes:
+        hrs, mins = divmod(int(total_minutes), 60)
+        lines.append(f"Its {hrs}h {mins}m of playtime will be lost." if hrs else f"Its {mins}m of playtime will be lost.")
+    try:
+        bdir = helpers.get_backup_dir(game_id, name)
+        has_saves = os.path.isdir(bdir) and any(files for _, _, files in os.walk(bdir))
+    except Exception:
+        has_saves = False
+    if has_saves:
+        lines.append("Its backed-up save files stay untouched in your backups folder.")
+
+    def do_delete(close):
+        global current_view, focus_game_id
+        try:
+            db.delete_game(game_id)
+        except Exception as e:
+            helpers.log(f"[DEBUG] Failed to delete ghost {game_id}: {e}")
+            close(on_complete=lambda: open_confirm_panel(
+                "Delete failed", "Something went wrong, so nothing was deleted.",
+                [("OK", "light", lambda c: c())], height=230))
+            return
+        # Cached art is re-downloadable, so it can go; save backups are deliberately left alone.
+        for art_path in (helpers.get_cover_art_path(game_id, name), helpers.get_hero_art_path(game_id, name)):
+            try:
+                if art_path and os.path.exists(art_path):
+                    os.remove(art_path)
+            except Exception:
+                pass
+        # The page being shown no longer has a game - go back to the library.
+        if focus_game_id == game_id:
+            focus_game_id = None
+        current_view = "library"
+        close(on_complete=refresh_all)
+
+    open_confirm_panel(
+        "Delete permanently?", "\n\n".join(lines),
+        [("No", "dark", lambda close: close()), ("Yes", "danger", do_delete)],
+        height=290 if len(lines) > 2 else 260
+    )
+
+
+def relink_ghost_game(game_id):
+    """Called by the RELINK button on a ghost's focus page. A ghost is a game that was
+    removed from the library but is still remembered (name, playtime, last played, saves).
+    Asks for the game's exe; on success the ghost becomes a normal installed game with its
+    playtime/saves intact, and the same page redraws in full color with a LAUNCH button."""
+    ghost = next((g for g in db.get_archived_games() if g[0] == game_id), None)
+    if ghost is None:
+        return
+    g_id, name, old_exe, old_save, last_played, total_minutes = ghost
+
+    path = filedialog.askopenfilename(
+        filetypes=[("Executable files", "*.exe"), ("All files", "*.*")],
+        title=f"Locate {name}"
+    )
+    if not path:
+        return
+    if not os.path.exists(path):
+        open_confirm_panel("Relink Game", "That file doesn't exist.", [("OK", "light", lambda c: c())], height=230)
+        return
+    # Same hard rule as Add Game: a save folder may never be (or contain) the exe's install folder.
+    if old_save and helpers.paths_conflict(old_save, path):
+        open_confirm_panel("Relink Game", "That exe's folder overlaps this game's save folder - pick a different exe.", [("OK", "light", lambda c: c())], height=240)
+        return
+    try:
+        db.relink_game(game_id, path)
+    except Exception as e:
+        helpers.log(f"[DEBUG] Failed to relink game {game_id}: {e}")
+        open_confirm_panel("Relink Game", "Failed to relink game.", [("OK", "light", lambda c: c())], height=230)
+        return
+
+    refresh_all()
+
+    def fetch_art():
+        # Only downloads if the cover/hero aren't already cached (fetch_game_art checks).
+        helpers.fetch_game_art(game_id, name)
+        app.after(0, refresh_all)
+    threading.Thread(target=fetch_art, daemon=True).start()
+
 def open_game_settings_form(game):
     global add_game_window_open
     close_active_modal_if_any()  # if a modal is already open, swap it out instead of ignoring the click
@@ -1830,7 +2197,7 @@ def open_game_settings_form(game):
 
     redraw_all()
 
-    form = ctk.CTkCTkToplevel(app) if hasattr(ctk, "CTkCTkToplevel") else ctk.CTkToplevel(app)
+    form = InWindowPanel(app)  # in-window panel (was a separate CTkToplevel window)
     form.title(f"Settings - {name}")
     form.geometry("593x521")
     form.resizable(False, True)
@@ -1846,7 +2213,7 @@ def open_game_settings_form(game):
     target_w, target_h = 593, 521
     target_x = app.winfo_x() + (app.winfo_width() - target_w) // 2
     target_y = app.winfo_y() + (app.winfo_height() - target_h) // 2
-    form.geometry(f"593x521+{target_x}+{target_y}")
+    form.geometry("593x521")  # InWindowPanel centers itself
 
     form.configure(fg_color="#585858")
 
@@ -1869,7 +2236,7 @@ def open_game_settings_form(game):
         except Exception:
             pass
 
-    form.after(30, lambda: apply_form_rounded_corners(20))
+    # (no rounded-corner window region: it's a frame inside the main window now, and the card's own corner_radius rounds it)
 
     pop_steps = 12
     def run_pop_in(step=0):
@@ -1930,8 +2297,8 @@ def open_game_settings_form(game):
 
     delete_btn = ctk.CTkButton(
         modal_frame,
-        text="Delete Game",
-        width=90,
+        text="Remove Game",
+        width=100,
         height=26,
         font=get_ctk_font(11),
         fg_color="transparent",
@@ -2079,11 +2446,11 @@ def open_game_settings_form(game):
     def trigger_delete_confirm():
         delete_btn.place_forget()
         disc_lbl.configure(
-            text=f"Delete \"{name}\" from your library?\nThis only removes it from the launcher — save backups are kept.",
+            text=f"Remove \"{name}\" from your library?\nIt stays on as a ghost - your saves and playtime are kept.",
             text_color="#e06666"
         )
         cancel_plain_btn.configure(text="Keep Game", command=_bong(cancel_delete_confirm))
-        confirm_fire_btn.configure(text="Delete Forever", fg_color="#c0392b", hover_color="#992d22", text_color="#ffffff", command=_bong(do_delete_game))
+        confirm_fire_btn.configure(text="Remove Game", fg_color="#c0392b", hover_color="#992d22", text_color="#ffffff", command=_bong(do_delete_game))
 
     def cancel_delete_confirm():
         delete_btn.place(x=22, y=426, anchor="w")
@@ -2092,41 +2459,26 @@ def open_game_settings_form(game):
         confirm_fire_btn.configure(text="Confirm", fg_color="#d9d9d9", hover_color="#c0c0c0", text_color="#121216", command=_bong(confirm_form))
 
     def do_delete_game():
+        # "Remove Game" no longer erases anything: the game becomes a ghost (archived flag).
+        # Its row (name, playtime, last played, paths, launch args), its save backups AND
+        # its cover/hero art all stay exactly as they are - the ghost card needs that art,
+        # and the playtime/saves get written into every future .rpbackup.
         try:
-            if hasattr(db, "delete_game"):
-                db.delete_game(game_id)
-            else:
-                conn = db.get_connection() if hasattr(db, "get_connection") else sqlite3.connect(helpers.resource_path("games.db"))
-                cursor = conn.cursor()
-                cursor.execute("DELETE FROM games WHERE id = ?", (game_id,))
-                conn.commit()
-                conn.close()
+            db.archive_game(game_id)
         except Exception as e:
-            helpers.log(f"[DEBUG] Failed to delete game from DB: {e}")
-            feedback_lbl.configure(text="*Failed to delete game.*", text_color="#d9534f")
+            helpers.log(f"[DEBUG] Failed to archive game in DB: {e}")
+            feedback_lbl.configure(text="*Failed to remove game.*", text_color="#d9534f")
             return
 
-        # Cover/hero art is just downloaded display art (fetch_game_art() re-fetches it
-        # from SteamGridDB automatically whenever a game needs it and doesn't have it) -
-        # unlike save backups, which the confirmation dialog above correctly promises to
-        # KEEP. get_cover_art_path()/get_hero_art_path() are keyed by game_id, and
-        # re-adding a deleted game always gets a brand new id, so leaving these two files
-        # behind on delete is exactly what was silently bloating assets/covers and
-        # assets/heroes every time a game got removed and re-added. Safe to delete here:
-        # nothing unique to a playthrough lives in these files.
-        try:
-            cover_path = helpers.get_cover_art_path(game_id, name)
-            if os.path.isfile(cover_path):
-                os.remove(cover_path)
-            hero_path = helpers.get_hero_art_path(game_id, name)
-            if os.path.isfile(hero_path):
-                os.remove(hero_path)
-        except Exception as e:
-            helpers.log(f"[DEBUG] Failed to clean up art for deleted game {game_id}: {e}")
-
-        global selected_game_id
+        global selected_game_id, current_view, focus_game_id
         if selected_game_id == game_id:
             selected_game_id = None
+        # If this was opened from the single-game (focus) page, that page no longer has a
+        # game to show - go back to the library, where the ghost now lives. Set BEFORE the
+        # modal's close routine runs, since it re-aims the sidebar indicator off current_view.
+        if current_view == "focus" and focus_game_id == game_id:
+            focus_game_id = None
+            current_view = "library"
 
         close_modal_with_animation(on_complete=lambda: [
             form.destroy(),
@@ -2221,7 +2573,7 @@ def open_add_game_form():
 
     redraw_all()
 
-    form = ctk.CTkCTkToplevel(app) if hasattr(ctk, "CTkCTkToplevel") else ctk.CTkToplevel(app)
+    form = InWindowPanel(app)  # in-window panel (was a separate CTkToplevel window)
     form.title("Add games to launcher")
     form.geometry("593x525")
     form.resizable(False, False)
@@ -2237,7 +2589,7 @@ def open_add_game_form():
     target_w, target_h = 593, 525
     target_x = app.winfo_x() + (app.winfo_width() - target_w) // 2
     target_y = app.winfo_y() + (app.winfo_height() - target_h) // 2
-    form.geometry(f"593x525+{target_x}+{target_y}")
+    form.geometry("593x525")  # InWindowPanel centers itself
 
     form.configure(fg_color="#585858")
 
@@ -2260,7 +2612,7 @@ def open_add_game_form():
         except Exception:
             pass
 
-    form.after(30, lambda: apply_form_rounded_corners(20))
+    # (no rounded-corner window region: it's a frame inside the main window now, and the card's own corner_radius rounds it)
 
     pop_steps = 12
     def run_pop_in(step=0):
@@ -2541,7 +2893,7 @@ def open_backup_info_window():
 
     redraw_all()
 
-    form = ctk.CTkCTkToplevel(app) if hasattr(ctk, "CTkCTkToplevel") else ctk.CTkToplevel(app)
+    form = InWindowPanel(app)  # in-window panel (was a separate CTkToplevel window)
     form.title("Backup & Restore")
     form.geometry("593x580")
     form.resizable(False, False)
@@ -2553,7 +2905,7 @@ def open_backup_info_window():
     target_w, target_h = 593, 580
     target_x = app.winfo_x() + (app.winfo_width() - target_w) // 2
     target_y = app.winfo_y() + (app.winfo_height() - target_h) // 2
-    form.geometry(f"593x580+{target_x}+{target_y}")
+    form.geometry("593x580")  # InWindowPanel centers itself
 
     form.configure(fg_color="#585858")
 
@@ -2576,7 +2928,7 @@ def open_backup_info_window():
         except Exception:
             pass
 
-    form.after(30, lambda: apply_form_rounded_corners(20))
+    # (no rounded-corner window region: it's a frame inside the main window now, and the card's own corner_radius rounds it)
 
     pop_steps = 12
     def run_pop_in(step=0):
@@ -2670,12 +3022,14 @@ def open_backup_info_window():
     ])
 
     add_section("Restoring your data (after reinstalling a game, or on a new PC)", [
-        "Add the game back to your library like normal (or reinstall Respawn Point first "
-        "if this is a new PC).",
         "Click \"Restore from Backup\" and pick the backup file you saved earlier.",
-        "Respawn Point puts the save files back where that game expects them, and restores "
-        "the playtime/last-played stats - your 43 hours (or however long) come back exactly "
-        "as they were, and \"last played\" picks up counting from that saved date again.",
+        "Games already in your library get their playtime/last-played stats and saves back "
+        "- your 43 hours (or however long) come back exactly as they were. Games that "
+        "aren't in your library yet (like on a new PC) come back as ghosts: black and white "
+        "cards at the end of the Games Library.",
+        "To bring a ghost back, click it to open its page, press the RELINK button, then "
+        "pick the game's exe. If its save folder is blank, set it once in the game's settings - saves are "
+        "only ever put back into an empty save folder, never over existing files.",
     ])
 
     tip_lbl = ctk.CTkLabel(
@@ -2735,10 +3089,13 @@ def open_backup_info_window():
             def do_restore():
                 try:
                     restored, skipped = helpers.restore_backup_archive(zip_path)
+                    new_ghosts = list(getattr(helpers, "last_restore_new_ghosts", []))
 
                     def done():
                         if restored:
                             msg = f"*Restored {len(restored)} game(s).*"
+                            if new_ghosts:
+                                msg += f" {len(new_ghosts)} weren't in your library, so they came back as ghosts - relink them in the Games Library."
                             if skipped:
                                 msg += f" Not in your library yet, so skipped: {', '.join(skipped)}."
                             status_lbl.configure(text=msg, text_color="#5cb85c")
@@ -2752,6 +3109,13 @@ def open_backup_info_window():
                         refresh_all()
 
                     app.after(0, done)
+
+                    # Ghosts created by this restore have no cover/hero yet - fetch them in
+                    # this same worker thread (never blocks the UI), then redraw once.
+                    if new_ghosts:
+                        for _gid, _gname in new_ghosts:
+                            helpers.fetch_game_art(_gid, _gname)
+                        app.after(0, refresh_all)
                 except Exception as e:
                     print(f"[DEBUG] restore_backup_archive failed: {e}")
                     traceback.print_exc()
@@ -3042,7 +3406,7 @@ def open_music_popup():
 
     panel_w, panel_h = 320, 80
 
-    popup = ctk.CTkCTkToplevel(app) if hasattr(ctk, "CTkCTkToplevel") else ctk.CTkToplevel(app)
+    popup = InWindowPanel(app)  # in-window panel (was a separate CTkToplevel window)
     music_popup_window = popup  # set now (not at the end) so refresh_status_label()'s
                                  # "am I still the current popup" check below passes on
                                  # its very first call instead of on nothing at all
@@ -3060,28 +3424,22 @@ def open_music_popup():
     app.update_idletasks()
     target_x = app.winfo_x() + config.WINDOW_W - 45 - panel_w
     target_y = app.winfo_y() + 50
-    popup.geometry(f"{panel_w}x{panel_h}+{target_x}+{target_y}")
+    popup.geometry(f"{panel_w}x{panel_h}")
+    popup.place_at(config.WINDOW_W - 45 - panel_w, 50)
     app.update()  # make sure the launcher is fully painted before grabbing its pixels
 
     # Real on-screen size in pixels. Computed from the requested size and the display
     # scaling rather than popup.winfo_width()/height(): a not-yet-mapped Toplevel reports
     # a default ~200x200 size there, which produced a wrongly-sized pill image.
     try:
-        _scale = float(ctk.ScalingTracker.get_window_scaling(popup))
+        _scale = float(ctk.ScalingTracker.get_window_scaling(app))
     except Exception:
         _scale = 1.0
     px_w = max(1, round(panel_w * _scale))
     px_h = max(1, round(panel_h * _scale))
     px_x, px_y = target_x, target_y
 
-    # DWM would otherwise round the popup's corners itself (Win 11) - hard-edged again.
-    try:
-        _hwnd = ctypes.windll.user32.GetParent(popup.winfo_id())
-        ctypes.windll.dwmapi.DwmSetWindowAttribute(
-            _hwnd, 33, ctypes.byref(ctypes.c_int(1)), ctypes.sizeof(ctypes.c_int)  # DONOTROUND
-        )
-    except Exception:
-        pass
+    # (no DWM corner tweak needed: the pill is a frame inside the main window now)
 
     def build_pill_image():
         from PIL import ImageGrab
@@ -3166,6 +3524,10 @@ def close_music_popup():
             pass
     _animate_popup_alpha(popup, 8, reverse=True, on_complete=destroy_popup)
 
+def redraw_all():
+    _redraw_all_impl()
+    _keep_panels_on_top()
+
 def refresh_all():
     games = db.get_all_games()
     global selected_game_id
@@ -3197,7 +3559,7 @@ def _destroy_scrollable_frame_completely(frame):
         except Exception:
             pass
 
-def redraw_all():
+def _redraw_all_impl():
     global current_hero_pil, hero_bg_item, text_overlay_item, library_frame
     global library_search_entry_widget, library_content_wrap, library_grid_holder
     global library_card_container, library_no_games_lbl, library_grid_cards
@@ -3220,9 +3582,13 @@ def redraw_all():
         library_no_games_lbl = None
         library_grid_cards = {}
 
-    global _last_known_games
+    global _last_known_games, _last_known_ghosts, _ghost_id_set
     _last_known_games = db.get_all_games()
-    games_by_id = {g[0]: g for g in _last_known_games}
+    _last_known_ghosts = db.get_archived_games()
+    _ghost_id_set = {g[0] for g in _last_known_ghosts}
+    # Ghosts are included so the focus page can show one (carousel selection is always an
+    # installed game, so adding ghosts to this lookup never changes carousel behaviour).
+    games_by_id = {g[0]: g for g in _last_known_games + _last_known_ghosts}
     # Focus view shows focus_game_id (set only by clicking a game in the library) instead of
     # selected_game_id (the carousel's own centered game) - kept separate so opening/closing
     # the focus page never disturbs whatever was centered in the actual carousel.

@@ -24,7 +24,8 @@ def init_db():
             save_path TEXT,
             last_played TEXT,
             total_minutes INTEGER DEFAULT 0,
-            launch_args TEXT DEFAULT ''
+            launch_args TEXT DEFAULT '',
+            archived INTEGER DEFAULT 0
         )
     """)
     # Migration for libraries created before launch arguments existed: add the column
@@ -33,6 +34,10 @@ def init_db():
     existing_columns = [row[1] for row in cursor.fetchall()]
     if "launch_args" not in existing_columns:
         cursor.execute("ALTER TABLE games ADD COLUMN launch_args TEXT DEFAULT ''")
+    # Migration for libraries created before "ghost" (archived) games existed. Existing rows
+    # all get archived = 0, i.e. they stay ordinary installed games - nothing is touched.
+    if "archived" not in existing_columns:
+        cursor.execute("ALTER TABLE games ADD COLUMN archived INTEGER DEFAULT 0")
     conn.commit()
     conn.close()
 
@@ -49,12 +54,77 @@ def add_game_to_db(name, exe_path, save_path, launch_args=""):
     return new_id
 
 def get_all_games():
+    """Installed (non-ghost) games only. Keeps the same 6-column tuple shape main.py
+    unpacks everywhere, and because ghosts are filtered out HERE, the carousel, arrow
+    keys, recent-games view and launching all ignore ghosts automatically."""
     conn = sqlite3.connect(DB_PATH)
     cursor = conn.cursor()
-    cursor.execute("SELECT id, name, exe_path, save_path, last_played, total_minutes FROM games")
+    cursor.execute(
+        "SELECT id, name, exe_path, save_path, last_played, total_minutes FROM games "
+        "WHERE COALESCE(archived, 0) = 0"
+    )
     rows = cursor.fetchall()
     conn.close()
     return rows
+
+def get_archived_games():
+    """Ghost games only (removed from the library but remembered), same 6-column shape."""
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute(
+        "SELECT id, name, exe_path, save_path, last_played, total_minutes FROM games "
+        "WHERE COALESCE(archived, 0) = 1 ORDER BY id"
+    )
+    rows = cursor.fetchall()
+    conn.close()
+    return rows
+
+def get_every_game():
+    """Installed games AND ghosts, with a 7th column (archived, 0/1). Used by backup/restore
+    so a ghost's memory is written into every .rpbackup."""
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute(
+        "SELECT id, name, exe_path, save_path, last_played, total_minutes, COALESCE(archived, 0) FROM games"
+    )
+    rows = cursor.fetchall()
+    conn.close()
+    return rows
+
+def archive_game(game_id):
+    """Turns a game into a ghost. The row (name, stats, paths, launch args) is kept as-is."""
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute("UPDATE games SET archived = 1 WHERE id = ?", (game_id,))
+    conn.commit()
+    conn.close()
+
+def relink_game(game_id, exe_path):
+    """Brings a ghost back as a normal installed game pointing at a new exe. Playtime,
+    last played, save path and launch args are untouched."""
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute(
+        "UPDATE games SET exe_path = ?, archived = 0 WHERE id = ?",
+        (exe_path, game_id)
+    )
+    conn.commit()
+    conn.close()
+
+def add_archived_game(name, last_played, total_minutes):
+    """Creates a ghost directly (used when restoring a backup that has a game this
+    library doesn't know yet). No exe/save path - those are machine-specific."""
+    conn = sqlite3.connect(DB_PATH)
+    cursor = conn.cursor()
+    cursor.execute(
+        "INSERT INTO games (name, exe_path, save_path, last_played, total_minutes, archived) "
+        "VALUES (?, '', '', ?, ?, 1)",
+        (name, last_played, total_minutes or 0)
+    )
+    conn.commit()
+    new_id = cursor.lastrowid
+    conn.close()
+    return new_id
 
 def get_launch_args(game_id):
     """Returns the launch-arguments string for one game ('' if none). Kept separate from
