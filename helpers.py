@@ -3,6 +3,7 @@ import sys
 import re
 import glob
 import time
+import threading
 import json
 import shutil
 import zipfile
@@ -93,6 +94,67 @@ def get_backup_dir(game_id, name):
     os.makedirs(os.path.dirname(path), exist_ok=True)
     return path
 
+class _NeedFullCopy(Exception):
+    """Raised when a save folder contains something the incremental sync doesn't handle
+    (a symlinked folder) - backup_save() then falls back to the classic full copy."""
+
+def _unchanged(src_stat, dst_path):
+    try:
+        d = os.stat(dst_path)
+    except OSError:
+        return False
+    return d.st_size == src_stat.st_size and d.st_mtime_ns == src_stat.st_mtime_ns
+
+def _sync_tree(src, dst):
+    """Makes dst an exact mirror of src, copying ONLY files that are new or changed (same
+    size + same modified time = already backed up, skipped). Reads from src, writes only
+    inside dst - src is never modified. Each changed file is written to a temp name and
+    swapped in, so an interruption can never leave a half-written file in the backup.
+    Returns (copied, skipped)."""
+    os.makedirs(dst, exist_ok=True)
+    keep_files, keep_dirs = set(), {os.path.normpath(dst)}
+    copied = skipped = 0
+
+    for root, dirs, files in os.walk(src):
+        for d in dirs:
+            if os.path.islink(os.path.join(root, d)):
+                raise _NeedFullCopy()
+        rel = os.path.relpath(root, src)
+        droot = dst if rel == "." else os.path.join(dst, rel)
+        if os.path.isfile(droot):          # a file where a folder is now needed
+            os.remove(droot)
+        os.makedirs(droot, exist_ok=True)
+        keep_dirs.add(os.path.normpath(droot))
+        for f in files:
+            sp, dp = os.path.join(root, f), os.path.join(droot, f)
+            keep_files.add(os.path.normpath(dp))
+            st = os.stat(sp)
+            if _unchanged(st, dp):
+                skipped += 1
+                continue
+            if os.path.isdir(dp):          # a folder where a file is now needed
+                shutil.rmtree(dp)
+            tmp = dp + ".rpbak-tmp"
+            shutil.copy2(sp, tmp)
+            os.replace(tmp, dp)
+            copied += 1
+
+    # Remove anything in the backup that no longer exists in the live save (same as the
+    # old delete-and-recopy behaviour: the backup always equals the live folder).
+    for root, dirs, files in os.walk(dst, topdown=False):
+        for f in files:
+            fp = os.path.normpath(os.path.join(root, f))
+            if fp not in keep_files:
+                os.remove(fp)
+        for d in dirs:
+            dp = os.path.normpath(os.path.join(root, d))
+            if dp not in keep_dirs:
+                try:
+                    os.rmdir(dp)
+                except OSError:
+                    shutil.rmtree(dp, ignore_errors=True)
+    return copied, skipped
+
 def backup_save(game_id, name, save_path):
     if not save_path or not os.path.isdir(save_path):
         print(f"[DEBUG] Skipping backup - save folder not found: {save_path}")
@@ -103,10 +165,15 @@ def backup_save(game_id, name, save_path):
 
     backup_dir = get_backup_dir(game_id, name)
     try:
-        if os.path.isdir(backup_dir):
-            shutil.rmtree(backup_dir)
-        shutil.copytree(save_path, backup_dir)
-        print(f"[DEBUG] Backed up save -> {backup_dir}")
+        try:
+            copied, skipped = _sync_tree(save_path, backup_dir)
+            print(f"[DEBUG] Backed up save -> {backup_dir} ({copied} changed, {skipped} unchanged)")
+        except _NeedFullCopy:
+            # Rare: the save folder contains a symlinked folder. Use the classic full copy.
+            if os.path.isdir(backup_dir):
+                shutil.rmtree(backup_dir)
+            shutil.copytree(save_path, backup_dir)
+            print(f"[DEBUG] Backed up save -> {backup_dir}")
     except Exception as e:
         print(f"[DEBUG] Backup failed: {e}")
 
@@ -301,7 +368,9 @@ def _resolve_placeholders(template):
 
     return resolved
 
-def find_save_candidates(game_name):
+def _find_save_candidates_from_manifest(game_name):
+    """The original lookup straight off the parsed manifest. Only used now as a fallback
+    if the compact index below can't be built for some reason."""
     manifest = load_manifest()
     if not manifest:
         return []
@@ -343,6 +412,107 @@ def find_save_candidates(game_name):
 
     return sorted(candidate_dirs)
 
+# --- Compact save-location index (fast auto-detect) ------------------------------------
+# The Ludusavi manifest is a huge YAML file. Parsing it takes seconds on a hard drive and
+# leaves a very large structure sitting in RAM for the rest of the session. The lookup only
+# ever needs, per game, the list of Windows save-path templates - so those are boiled down
+# once into a small JSON file next to the manifest (rebuilt automatically whenever the
+# manifest file changes) and the big parsed manifest is thrown away. Same matching rules,
+# same results, a fraction of the time and memory.
+_save_index = None
+_save_index_lock = threading.Lock()
+
+def _save_index_path():
+    return str(config.MANIFEST_CACHE_FILE) + ".saveindex.json"
+
+def _manifest_signature():
+    st = os.stat(config.MANIFEST_CACHE_FILE)
+    return [st.st_size, st.st_mtime_ns]
+
+def _save_templates_for_entry(entry):
+    """The path templates find_save_candidates would have considered for this game: tagged
+    'save' and not restricted to another OS (the exact filters it applied per file)."""
+    if not isinstance(entry, dict) or not entry.get("files"):
+        return []
+    templates = []
+    for path_template, meta in entry["files"].items():
+        tags = meta.get("tags", [])
+        if "save" not in tags:
+            continue
+        when_list = meta.get("when")
+        if when_list:
+            if not any(item.get("os") in (None, "windows") for item in when_list):
+                continue
+        templates.append(path_template)
+    return templates
+
+def _load_save_index():
+    global _save_index, _manifest_data
+    if _save_index is not None:
+        return _save_index
+    with _save_index_lock:
+        if _save_index is not None:
+            return _save_index
+
+        # Fast path: a saved index that still matches the manifest file on disk.
+        try:
+            sig = _manifest_signature()
+            with open(_save_index_path(), "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if data.get("v") == 1 and data.get("sig") == sig:
+                _save_index = [(k, t) for k, t in data["entries"]]
+                return _save_index
+        except Exception:
+            pass
+
+        # Slow path (first run, or manifest changed): parse the manifest once, boil it down.
+        manifest = load_manifest()
+        entries = []
+        if manifest:
+            entries = [[key.lower(), _save_templates_for_entry(entry)] for key, entry in manifest.items()]
+            try:
+                tmp_path = _save_index_path() + ".tmp"
+                with open(tmp_path, "w", encoding="utf-8") as f:
+                    json.dump({"v": 1, "sig": _manifest_signature(), "entries": entries}, f)
+                os.replace(tmp_path, _save_index_path())
+            except Exception as e:
+                print(f"[DEBUG] Could not save the auto-detect index (will rebuild next time): {e}")
+        _manifest_data = None  # free the big parsed manifest - the index is all we need
+        _save_index = [(k, t) for k, t in entries]
+        return _save_index
+
+def find_save_candidates(game_name):
+    try:
+        entries = _load_save_index()
+    except Exception:
+        return _find_save_candidates_from_manifest(game_name)
+    if not entries:
+        return []
+
+    match = None
+    lower_name = game_name.strip().lower()
+    for key_l, templates in entries:
+        if key_l == lower_name:
+            match = templates
+            break
+    if match is None:
+        for key_l, templates in entries:
+            if lower_name in key_l or key_l in lower_name:
+                match = templates
+                break
+    if match is None:
+        return []
+
+    candidate_dirs = set()
+    for path_template in match:
+        pattern = _resolve_placeholders(path_template)
+        if not pattern:
+            continue
+        for found in glob.glob(pattern):
+            candidate_dirs.add(os.path.dirname(found))
+
+    return sorted(candidate_dirs)
+
 # --- SteamGridDB Art Functions ---
 def _sgdb_request(url, retry=True):
     req = urllib.request.Request(
@@ -377,12 +547,22 @@ def _sgdb_request(url, retry=True):
         log(f"[DEBUG] Non-HTTP error calling SteamGridDB: {type(other_err).__name__}: {other_err}")
         raise
 
+_art_dirs_made = set()
+
+def _ensure_art_dir(path):
+    """Creates an art folder the first time it's needed, then remembers it. These two
+    getters run for every card on every redraw, and each used to hit the disk with a
+    makedirs() call. (Anything that actually WRITES art re-checks the folder itself.)"""
+    if path not in _art_dirs_made:
+        os.makedirs(path, exist_ok=True)
+        _art_dirs_made.add(path)
+
 def get_cover_art_path(game_id, name):
-    os.makedirs(config.COVER_ART_ROOT, exist_ok=True)
+    _ensure_art_dir(config.COVER_ART_ROOT)
     return os.path.join(config.COVER_ART_ROOT, f"{game_id}_{sanitize_name(name)}.png")
 
 def get_hero_art_path(game_id, name):
-    os.makedirs(config.HERO_ART_ROOT, exist_ok=True)
+    _ensure_art_dir(config.HERO_ART_ROOT)
     return os.path.join(config.HERO_ART_ROOT, f"{game_id}_{sanitize_name(name)}.png")
 
 def _download_sgdb_image(image_url, dest_path, name, label):
@@ -400,6 +580,7 @@ def _download_sgdb_image(image_url, dest_path, name, label):
     except urllib.error.HTTPError as e:
         log(f"[DEBUG] {label} download HTTP {e.code} for {name} - URL: {image_url}")
         return False
+    os.makedirs(os.path.dirname(dest_path), exist_ok=True)  # in case the folder was removed while running
     with open(dest_path, "wb") as f:
         f.write(image_bytes)
     log(f"[DEBUG] Saved {label} -> {dest_path}")

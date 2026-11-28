@@ -19,7 +19,7 @@ import urllib.request
 from tkinter import filedialog, StringVar, IntVar
 from ctypes import wintypes
 import customtkinter as ctk
-from PIL import Image, ImageTk, ImageDraw, ImageFont, ImageFilter
+from PIL import Image, ImageTk, ImageDraw, ImageFont, ImageFilter, ImageChops
 
 try:
     import ctypes
@@ -171,7 +171,19 @@ TEXT_REGION_Y = int(config.WINDOW_H * 0.35)
 TEXT_REGION_W = 600
 TEXT_REGION_H = 200
 
+_ctk_font_cache = {}
+_pil_font_cache = {}
+
 def get_ctk_font(size, weight="normal"):
+    key = (size, weight)
+    cached = _ctk_font_cache.get(key)
+    if cached is not None:
+        return cached
+    font = _build_ctk_font(size, weight)
+    _ctk_font_cache[key] = font
+    return font
+
+def _build_ctk_font(size, weight="normal"):
     font_family_candidates = ["Cal Sans SemiBold", "Cal Sans", "Segoe UI"]
     for family in font_family_candidates:
         try:
@@ -181,6 +193,17 @@ def get_ctk_font(size, weight="normal"):
     return ctk.CTkFont(size=size, weight=weight)
 
 def get_pil_font(size):
+    """Each size is loaded from disk ONCE and reused. This used to re-open and re-parse the
+    font file on every call - including every frame of the Launch/Delete button hover
+    animation - which on a hard drive means constant tiny file reads."""
+    cached = _pil_font_cache.get(size)
+    if cached is not None:
+        return cached
+    font = _build_pil_font(size)
+    _pil_font_cache[size] = font
+    return font
+
+def _build_pil_font(size):
     font_candidates = [
         FONT_FILE,
         helpers.resource_path(os.path.join("assets", "Fonts", "Cal Sans SemiBold.ttf")),
@@ -367,6 +390,69 @@ def draw_smooth_rounded_rect(w, h, radius, fill, supersample=4):
 _card_photo_cache = {}
 _card_pil_cache = {}
 
+# --- Disk-friendly art loading ---------------------------------------------------------
+# The launcher lives on a hard drive, where every file open is a slow seek. Cover art used
+# to be re-read and re-decoded from disk separately by the carousel, the library grid, the
+# focus page and the animations (once per size, and again every time the library page was
+# rebuilt). Now each file is decoded ONCE into RAM (keyed by path + modified time, so
+# changed art is still picked up) and every consumer shares that decoded copy. Consumers
+# only ever convert()/resize() it (which return new images), never edit it in place.
+_art_source_cache = {}
+_ART_SOURCE_MAX = 40
+_art_cache_lock = threading.Lock()
+
+def _art_mtime(path):
+    """Modified time of an art file, or None if it doesn't exist."""
+    if not path:
+        return None
+    try:
+        return os.path.getmtime(path)
+    except OSError:
+        return None
+
+def _load_art_source(path, mtime):
+    key = (path, mtime)
+    img = _art_source_cache.get(key)
+    if img is not None:
+        return img
+    img = Image.open(path)
+    img.load()  # decode now so the file handle is released and later use never touches disk
+    with _art_cache_lock:
+        if len(_art_source_cache) >= _ART_SOURCE_MAX:
+            try:
+                _art_source_cache.pop(next(iter(_art_source_cache)))
+            except Exception:
+                pass
+        _art_source_cache[key] = img
+    return img
+
+def _start_art_prewarm():
+    """Background thread, started shortly after launch: reads every game's cover into RAM
+    and pulls every hero image into the OS file cache, so the first time you open the
+    library or switch games the drive isn't being asked to seek for it."""
+    def work():
+        try:
+            for g in list(_last_known_games) + list(_last_known_ghosts):
+                cover = helpers.get_cover_art_path(g[0], g[1])
+                m = _art_mtime(cover)
+                if m is not None:
+                    try:
+                        _load_art_source(cover, m)
+                    except Exception:
+                        pass
+                hero = helpers.get_hero_art_path(g[0], g[1])
+                if _art_mtime(hero) is not None:
+                    try:
+                        with open(hero, "rb") as fh:
+                            while fh.read(1 << 20):
+                                pass
+                    except Exception:
+                        pass
+                time.sleep(0.01)  # stay gentle - never fight the UI for the disk
+        except Exception:
+            pass
+    threading.Thread(target=work, daemon=True).start()
+
 def _get_cached_card_pil(g_id, g_name, w, h):
     """Shared building block behind both get_cached_card_photo and get_cached_shine_frames -
     does the actual file decode/resize/rounded-mask work once and caches the raw PIL
@@ -374,10 +460,7 @@ def _get_cached_card_pil(g_id, g_name, w, h):
     file's own mtime, not just game id + size). Both callers reuse this instead of each
     decoding the same cover file separately."""
     cover_path = helpers.get_cover_art_path(g_id, g_name)
-    try:
-        mtime = os.path.getmtime(cover_path) if cover_path and os.path.exists(cover_path) else None
-    except Exception:
-        mtime = None
+    mtime = _art_mtime(cover_path)
 
     is_ghost = g_id in _ghost_id_set
     key = (g_id, int(w), int(h), mtime, is_ghost)
@@ -387,7 +470,7 @@ def _get_cached_card_pil(g_id, g_name, w, h):
 
     if mtime is not None:
         try:
-            pil_img = Image.open(cover_path)
+            pil_img = _load_art_source(cover_path, mtime)
         except Exception:
             pil_img = Image.new("RGB", (600, 900), (40, 40, 45))
     else:
@@ -634,6 +717,9 @@ def build_library_card_art(pil_img, card_w, card_h):
     hover_canvas = Image.alpha_composite(hover_canvas, ring)
     return normal_canvas, hover_canvas
 
+_lib_card_art_cache = {}   # (game, cover mtime, size, ghost) -> (normal, hover) PIL art
+_LIB_CARD_ART_MAX = 96
+
 def make_library_card_photos(pil_img, card_w, card_h):
     """Builds the normal + hover PhotoImages for a library grid card at full opacity.
     Both are rendered at the same outer pixel size (card art + LIB_CARD_PAD on
@@ -755,16 +841,55 @@ def load_settings_icon(size, color="white"):
     return img
 
 _hero_composite_cache = {}
+_HERO_COMPOSITE_MAX = 24
+_hero_base_cache = {}
+_HERO_BASE_MAX = 12
+_hero_gradient_cache = {}
 
-def build_background_composite(hero_path, width, height, game=None, is_running=False):
-    is_ghost = bool(game) and game[0] in _ghost_id_set
-    cache_key = (hero_path, width, height, add_game_window_open, current_view, game[0] if game else None, is_running, is_ghost)
-    if cache_key in _hero_composite_cache:
-        return _hero_composite_cache[cache_key]
+def _get_hero_gradient(width, height):
+    """The dark left/bottom/top/right fade laid over every hero image. It only depends on the
+    window size, so it's built once. It used to be rebuilt with a per-pixel Python loop
+    (~1M iterations) every time the background was rebuilt for a new game/view/popup -
+    a real stutter. Same exact values, now computed as one column strip + one row strip
+    that are added together (verified pixel-identical to the old loop)."""
+    key = (width, height)
+    cached = _hero_gradient_cache.get(key)
+    if cached is not None:
+        return cached
+    xs = []
+    for x in range(width):
+        frac = min(1.0, x / (width * 0.62))
+        left_alpha = int(235 * (1 - frac) + 40)
+        right_frac = max(0.0, (x - width * 0.94) / (width * 0.06))
+        xs.append(min(255, min(255, left_alpha) + int(60 * right_frac)))
+    ys = []
+    for y in range(height):
+        bottom_frac = max(0.0, (y - height * 0.62) / (height * 0.38))
+        top_frac = max(0.0, (height * 0.08 - y) / (height * 0.08))
+        ys.append(min(255, int(190 * bottom_frac) + int(70 * top_frac)))
+    col = Image.new("L", (width, 1))
+    col.putdata(xs)
+    col = col.resize((width, height), Image.NEAREST)
+    row = Image.new("L", (1, height))
+    row.putdata(ys)
+    row = row.resize((width, height), Image.NEAREST)
+    gradient = ImageChops.add(col, row)
+    _hero_gradient_cache[key] = gradient
+    return gradient
 
-    if hero_path and os.path.exists(hero_path):
+def _get_hero_base(hero_path, width, height, is_ghost):
+    """Hero art already decoded, scaled and cropped to the window size (and grayscale for
+    ghosts). Cached so switching view / opening a popup doesn't re-read the hero file from
+    the hard drive and redo the big LANCZOS resize."""
+    mtime = _art_mtime(hero_path) if hero_path else None
+    key = (hero_path, mtime, width, height, is_ghost)
+    cached = _hero_base_cache.get(key)
+    if cached is not None:
+        return cached
+
+    if mtime is not None:
         try:
-            img = Image.open(hero_path).convert("RGB")
+            img = _load_art_source(hero_path, mtime).convert("RGB")
             src_w, src_h = img.size
             scale = max(width / src_w, height / src_h)
             img = img.resize((int(src_w * scale), int(src_h * scale)), Image.LANCZOS)
@@ -779,23 +904,19 @@ def build_background_composite(hero_path, width, height, game=None, is_running=F
     if is_ghost:
         img = img.convert("L").convert("RGB")  # ghost game: hero art in black & white
 
-    gradient = Image.new("L", (width, height), 0)
-    gpix = gradient.load()
-    for x in range(width):
-        frac = min(1.0, x / (width * 0.62))
-        left_alpha = int(235 * (1 - frac) + 40)
-        for y in range(height):
-            gpix[x, y] = left_alpha
+    if len(_hero_base_cache) >= _HERO_BASE_MAX:
+        _hero_base_cache.pop(next(iter(_hero_base_cache)), None)
+    _hero_base_cache[key] = img
+    return img
 
-    for y in range(height):
-        bottom_frac = max(0.0, (y - height * 0.62) / (height * 0.38))
-        bottom_add = int(190 * bottom_frac)
-        top_frac = max(0.0, (height * 0.08 - y) / (height * 0.08))
-        top_add = int(70 * top_frac)
-        for x in range(width):
-            gpix[x, y] = min(255, gpix[x, y] + bottom_add + top_add)
-            right_frac = max(0.0, (x - width * 0.94) / (width * 0.06))
-            gpix[x, y] = min(255, gpix[x, y] + int(60 * right_frac))
+def build_background_composite(hero_path, width, height, game=None, is_running=False):
+    is_ghost = bool(game) and game[0] in _ghost_id_set
+    cache_key = (hero_path, _art_mtime(hero_path) if hero_path else None, width, height, add_game_window_open, current_view, game[0] if game else None, is_running, is_ghost)
+    if cache_key in _hero_composite_cache:
+        return _hero_composite_cache[cache_key]
+
+    img = _get_hero_base(hero_path, width, height, is_ghost)
+    gradient = _get_hero_gradient(width, height)
 
     black = Image.new("RGB", (width, height), (5, 5, 8))
     result = Image.composite(black, img, gradient).convert("RGB")
@@ -805,6 +926,8 @@ def build_background_composite(hero_path, width, height, game=None, is_running=F
         darken_overlay = Image.new("RGB", (width, height), (15, 15, 20))
         result = Image.blend(result, darken_overlay, 0.4)
 
+    if len(_hero_composite_cache) >= _HERO_COMPOSITE_MAX:
+        _hero_composite_cache.pop(next(iter(_hero_composite_cache)), None)
     _hero_composite_cache[cache_key] = result
     return result
 
@@ -959,7 +1082,7 @@ def animate_static_selection(new_game_id):
     hidden-card carousel, which doesn't apply here at all."""
     global selected_game_id, animation_in_progress, current_hero_pil
 
-    all_games = db.get_all_games()
+    all_games = _games_cached()
     if not all_games:
         return
     games_by_id = {g[0]: g for g in all_games}
@@ -1050,12 +1173,18 @@ def animate_static_selection(new_game_id):
 
     step(0)
 
+def _games_cached():
+    """The installed-games list from the last real redraw (kept fresh by redraw_all()),
+    so clicks/arrow keys/animations don't each open the database file on the hard drive.
+    Falls back to a real query if nothing has been loaded yet."""
+    return list(_last_known_games) if _last_known_games else db.get_all_games()
+
 _pending_arrow_dir = 0  # -1 / +1 = a Left/Right press waiting for the current animation to end; 0 = none
 
 def _arrow_target_game_id(direction):
     """The game one step left (-1) or right (+1) of the selected one, in library order,
     wrapping around at the ends (same wrap-around the windowed carousel already uses)."""
-    games = db.get_all_games()
+    games = _games_cached()
     if not games:
         return None
     ids = [g[0] for g in games]
@@ -1107,7 +1236,7 @@ def select_game(game_id, sfx="switch"):
     # the selection border needs to move (see animate_static_selection() and the
     # matching branch in redraw_all()). More than 5: fall back to the windowed
     # sliding-carousel animation, which is what that one was actually designed for.
-    if len(db.get_all_games()) <= 5:
+    if len(_games_cached()) <= 5:
         animate_static_selection(game_id)
     else:
         animate_transition(game_id)
@@ -1119,7 +1248,7 @@ def animate_transition(new_game_id):
         redraw_all()
         return
 
-    all_games = db.get_all_games()
+    all_games = _games_cached()
     if not all_games:
         return
     
@@ -1280,10 +1409,7 @@ def _get_track_source_pil(g_id, g_name):
     per-frame resize starts from a much smaller source instead, with no visible quality
     loss since it's still bigger than anything it gets resized down to."""
     cover_path = helpers.get_cover_art_path(g_id, g_name)
-    try:
-        mtime = os.path.getmtime(cover_path) if cover_path and os.path.exists(cover_path) else None
-    except Exception:
-        mtime = None
+    mtime = _art_mtime(cover_path)
 
     key = (g_id, mtime)
     cached = _track_source_cache.get(key)
@@ -1292,7 +1418,7 @@ def _get_track_source_pil(g_id, g_name):
 
     try:
         if mtime is not None:
-            pil_img = Image.open(cover_path).convert("RGBA")
+            pil_img = _load_art_source(cover_path, mtime).convert("RGBA")
         else:
             pil_img = Image.new("RGBA", (600, 900), (40, 40, 45, 255))
     except Exception:
@@ -1821,20 +1947,28 @@ def render_library_grid():
             continue
 
         cover_path = helpers.get_cover_art_path(g_id, g_name)
-        try:
-            if cover_path and os.path.exists(cover_path):
-                pil_img = Image.open(cover_path)
-            else:
-                pil_img = Image.new("RGB", (600, 900), (40, 40, 45))
-        except Exception:
-            pil_img = Image.new("RGB", (600, 900), (40, 40, 45))
-
         is_ghost = g_id in ghost_ids
-        if is_ghost:
-            # Ghost = removed game the launcher still remembers: cover goes black & white.
-            pil_img = pil_img.convert("L").convert("RGB")
+        cover_mtime = _art_mtime(cover_path)
+        art_key = (g_id, cover_mtime, card_w, card_h, is_ghost)
+        built = _lib_card_art_cache.get(art_key)
+        if built is None:
+            try:
+                if cover_mtime is not None:
+                    pil_img = _load_art_source(cover_path, cover_mtime)
+                else:
+                    pil_img = Image.new("RGB", (600, 900), (40, 40, 45))
+            except Exception:
+                pil_img = Image.new("RGB", (600, 900), (40, 40, 45))
 
-        normal_art, hover_art = build_library_card_art(pil_img, card_w, card_h)
+            if is_ghost:
+                # Ghost = removed game the launcher still remembers: cover goes black & white.
+                pil_img = pil_img.convert("L").convert("RGB")
+
+            built = build_library_card_art(pil_img, card_w, card_h)
+            if len(_lib_card_art_cache) >= _LIB_CARD_ART_MAX:
+                _lib_card_art_cache.pop(next(iter(_lib_card_art_cache)), None)
+            _lib_card_art_cache[art_key] = built
+        normal_art, hover_art = built
         hover_photo = ImageTk.PhotoImage(hover_art)
         start_photo = make_faded_card_photo(normal_art, 0.0)
         card_image_refs[f"lib_card_{g_id}_hover"] = hover_photo
@@ -4058,6 +4192,7 @@ main_canvas.bind("<ButtonPress-1>", lambda e: main_canvas.focus_set(), add="+")
 app.after(700, lambda: main_canvas.focus_force())
 
 refresh_all()
+app.after(1200, _start_art_prewarm)
 app.after(16, animate_launch_hover)
 init_fire_particles()
 app.after(16, animate_fire_particles)
